@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
 	"net"
@@ -14,11 +15,14 @@ import (
 )
 
 var (
+	httpPort         = layers.TCPPort(9000)
+	httpsPort        = layers.TCPPort(9443)
 	bannedPath       = "/blocked"
 	bannedHeaderName = "x-demo-block"
 	bannedHeaderVal  = "yes"
 	bannedUserAgent  = "badbot"
 	bannedBodyWord   = "blocked"
+	bannedSNI        = "blocked.demo.local"
 	maxBufferSize    = 8192
 )
 
@@ -51,17 +55,19 @@ func main() {
 	}
 	defer handle.Close()
 
-	if err := handle.SetBPFFilter("tcp and ip and port 9000"); err != nil {
+	if err := handle.SetBPFFilter("tcp and ip and (port 9000 or port 9443)"); err != nil {
 		log.Fatal(err)
 	}
 
 	fmt.Println("DPI demo listening on", iface)
 	fmt.Println("Link type:", handle.LinkType())
-	fmt.Println("Rules:")
+	fmt.Println("HTTP rules on port 9000:")
 	fmt.Println(" - block path containing", bannedPath)
 	fmt.Println(" - block header", bannedHeaderName+":", bannedHeaderVal)
 	fmt.Println(" - block User-Agent containing", bannedUserAgent)
 	fmt.Println(" - block POST body containing", bannedBodyWord)
+	fmt.Println("TLS rule on port 9443:")
+	fmt.Println(" - block SNI", bannedSNI)
 
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	for packet := range packetSource.Packets() {
@@ -88,8 +94,7 @@ func handlePacket(handle *pcap.Handle, packet gopacket.Packet) {
 		return
 	}
 
-	// Only inspect client -> server requests to port 9000.
-	if tcp.DstPort != 9000 {
+	if tcp.DstPort != httpPort && tcp.DstPort != httpsPort {
 		return
 	}
 
@@ -116,10 +121,17 @@ func handlePacket(handle *pcap.Handle, packet gopacket.Packet) {
 		st.buf = st.buf[len(st.buf)-maxBufferSize:]
 	}
 
-	fmt.Printf("Seen %s:%d -> %s:%d payload=%q\n",
-		ip.SrcIP, tcp.SrcPort, ip.DstIP, tcp.DstPort, string(tcp.Payload))
+	fmt.Printf("Seen %s:%d -> %s:%d payload_len=%d\n",
+		ip.SrcIP, tcp.SrcPort, ip.DstIP, tcp.DstPort, len(tcp.Payload))
 
-	reason := detectHTTPBlock(st.buf)
+	var reason string
+	switch tcp.DstPort {
+	case httpPort:
+		reason = detectHTTPBlock(st.buf)
+	case httpsPort:
+		reason = detectTLSBlock(st.buf)
+	}
+
 	if reason != "" {
 		st.blocked = true
 		mu.Unlock()
@@ -140,7 +152,6 @@ func handlePacket(handle *pcap.Handle, packet gopacket.Packet) {
 func detectHTTPBlock(data []byte) string {
 	s := string(data)
 
-	// Need at least one request line ending before we do useful work.
 	lineEnd := strings.Index(s, "\r\n")
 	if lineEnd == -1 {
 		return ""
@@ -155,12 +166,10 @@ func detectHTTPBlock(data []byte) string {
 	method := parts[0]
 	path := parts[1]
 
-	// Rule 1: URL/path blocking
 	if strings.Contains(path, bannedPath) {
 		return "blocked URL path: " + path
 	}
 
-	// Headers may not be complete yet.
 	headersEnd := strings.Index(s, "\r\n\r\n")
 	if headersEnd == -1 {
 		return ""
@@ -169,7 +178,6 @@ func detectHTTPBlock(data []byte) string {
 	headerPart := s[lineEnd+2 : headersEnd]
 	body := s[headersEnd+4:]
 
-	// Rule 2a: custom header
 	headers := strings.Split(headerPart, "\r\n")
 	for _, h := range headers {
 		colon := strings.Index(h, ":")
@@ -189,14 +197,133 @@ func detectHTTPBlock(data []byte) string {
 		}
 	}
 
-	// Rule 3: POST body
-	if method == "POST" {
-		if strings.Contains(strings.ToLower(body), bannedBodyWord) {
-			return "blocked POST body containing " + bannedBodyWord
-		}
+	if method == "POST" && strings.Contains(strings.ToLower(body), bannedBodyWord) {
+		return "blocked POST body containing " + bannedBodyWord
 	}
 
 	return ""
+}
+
+func detectTLSBlock(data []byte) string {
+	sni, ok := extractTLSClientHelloSNI(data)
+	if !ok {
+		return ""
+	}
+	if strings.EqualFold(sni, bannedSNI) {
+		return "blocked TLS SNI: " + sni
+	}
+	return ""
+}
+
+func extractTLSClientHelloSNI(data []byte) (string, bool) {
+	if len(data) < 5 {
+		return "", false
+	}
+	if data[0] != 0x16 {
+		return "", false
+	}
+
+	recordLen := int(binary.BigEndian.Uint16(data[3:5]))
+	if len(data) < 5+recordLen {
+		return "", false
+	}
+
+	record := data[5 : 5+recordLen]
+	if len(record) < 4 || record[0] != 0x01 {
+		return "", false
+	}
+
+	helloLen := int(record[1])<<16 | int(record[2])<<8 | int(record[3])
+	if len(record) < 4+helloLen {
+		return "", false
+	}
+
+	hello := record[4 : 4+helloLen]
+	if len(hello) < 34 {
+		return "", false
+	}
+
+	pos := 34
+
+	if len(hello) < pos+1 {
+		return "", false
+	}
+	sessionIDLen := int(hello[pos])
+	pos++
+	if len(hello) < pos+sessionIDLen {
+		return "", false
+	}
+	pos += sessionIDLen
+
+	if len(hello) < pos+2 {
+		return "", false
+	}
+	cipherSuitesLen := int(binary.BigEndian.Uint16(hello[pos : pos+2]))
+	pos += 2
+	if len(hello) < pos+cipherSuitesLen {
+		return "", false
+	}
+	pos += cipherSuitesLen
+
+	if len(hello) < pos+1 {
+		return "", false
+	}
+	compressionMethodsLen := int(hello[pos])
+	pos++
+	if len(hello) < pos+compressionMethodsLen {
+		return "", false
+	}
+	pos += compressionMethodsLen
+
+	if len(hello) < pos+2 {
+		return "", false
+	}
+	extensionsLen := int(binary.BigEndian.Uint16(hello[pos : pos+2]))
+	pos += 2
+	if len(hello) < pos+extensionsLen {
+		return "", false
+	}
+
+	extensionsEnd := pos + extensionsLen
+	for pos+4 <= extensionsEnd {
+		extType := binary.BigEndian.Uint16(hello[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(hello[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > extensionsEnd {
+			return "", false
+		}
+
+		if extType == 0x0000 {
+			ext := hello[pos : pos+extLen]
+			if len(ext) < 2 {
+				return "", false
+			}
+
+			listLen := int(binary.BigEndian.Uint16(ext[0:2]))
+			if len(ext) < 2+listLen {
+				return "", false
+			}
+
+			p := 2
+			for p+3 <= 2+listLen {
+				nameType := ext[p]
+				nameLen := int(binary.BigEndian.Uint16(ext[p+1 : p+3]))
+				p += 3
+				if p+nameLen > 2+listLen {
+					return "", false
+				}
+				if nameType == 0x00 {
+					return string(ext[p : p+nameLen]), true
+				}
+				p += nameLen
+			}
+			return "", false
+		}
+
+		pos += extLen
+	}
+
+	return "", false
 }
 
 func injectRSTPair(handle *pcap.Handle, eth *layers.Ethernet, ip *layers.IPv4, tcp *layers.TCP) error {
@@ -258,13 +385,8 @@ func injectRST(handle *pcap.Handle,
 		ComputeChecksums: true,
 	}
 
-	linkType := handle.LinkType()
-
-	if linkType == layers.LinkTypeEthernet && origEth != nil {
-		eth := &layers.Ethernet{
-			EthernetType: layers.EthernetTypeIPv4,
-		}
-
+	if handle.LinkType() == layers.LinkTypeEthernet && origEth != nil {
+		eth := &layers.Ethernet{EthernetType: layers.EthernetTypeIPv4}
 		if !reverse {
 			eth.SrcMAC = origEth.SrcMAC
 			eth.DstMAC = origEth.DstMAC

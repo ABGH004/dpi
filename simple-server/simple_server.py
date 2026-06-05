@@ -1,14 +1,22 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
+import ssl
+import threading
 import time
+
+
+HTTP_PORT = 9000
+HTTPS_PORT = 9443
+
 
 class QuietHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
+
 class H(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        # Optional: quieter default logging
-        print("[HTTP]", format % args)
+    def log_message(self, fmt, *args):
+        scheme = "HTTPS" if isinstance(self.connection, ssl.SSLSocket) else "HTTP"
+        print(f"[{scheme}] {fmt % args}")
 
     def _safe_send_text(self, body: bytes, code=200):
         try:
@@ -24,24 +32,27 @@ class H(BaseHTTPRequestHandler):
         except OSError as e:
             print(f"Socket write failed: {e}")
 
+    def _response_body(self, method_name: str) -> bytes:
+        if self.path == "/blocked":
+            return b"sensitive censored data\n"
+        return f"hello from {method_name}\n".encode()
+
     def do_GET(self):
-        print("\n--- GET received ---")
+        scheme = "HTTPS" if isinstance(self.connection, ssl.SSLSocket) else "HTTP"
+        print(f"\n--- {scheme} GET received ---")
         print("Path:", self.path)
+        print("Host:", self.headers.get("Host"))
         print("User-Agent:", self.headers.get("User-Agent"))
         print("X-Demo-Block:", self.headers.get("X-Demo-Block"))
 
         time.sleep(1.0)
-
-        if self.path == "/blocked":
-            body = b"sensitive censored data\n"
-        else:
-            body = b"hello from GET\n"
-
-        self._safe_send_text(body)
+        self._safe_send_text(self._response_body(f"{scheme} GET"))
 
     def do_POST(self):
-        print("\n--- POST received ---")
+        scheme = "HTTPS" if isinstance(self.connection, ssl.SSLSocket) else "HTTP"
+        print(f"\n--- {scheme} POST received ---")
         print("Path:", self.path)
+        print("Host:", self.headers.get("Host"))
         print("User-Agent:", self.headers.get("User-Agent"))
         print("X-Demo-Block:", self.headers.get("X-Demo-Block"))
 
@@ -50,14 +61,44 @@ class H(BaseHTTPRequestHandler):
         print("Body:", body)
 
         time.sleep(1.0)
+        self._safe_send_text(self._response_body(f"{scheme} POST"))
 
-        if self.path == "/blocked":
-            resp = b"sensitive censored data\n"
+
+def build_ssl_context(certfile: str, keyfile: str) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    return ctx
+
+
+def serve_http():
+    print(f"HTTP server listening on 0.0.0.0:{HTTP_PORT}")
+    QuietHTTPServer(("0.0.0.0", HTTP_PORT), H).serve_forever()
+
+
+def serve_https():
+    default_ctx = build_ssl_context("./simple-server/ok.demo.local.crt", "./simple-server/ok.demo.local.key")
+    blocked_ctx = build_ssl_context("./simple-server/blocked.demo.local.crt", "./simple-server/blocked.demo.local.key")
+
+    def sni_callback(sock: ssl.SSLSocket, server_name: str, initial_ctx: ssl.SSLContext):
+        print("TLS SNI:", server_name)
+        if server_name == "blocked.demo.local":
+            sock.context = blocked_ctx
         else:
-            resp = b"hello from POST\n"
+            sock.context = default_ctx
 
-        self._safe_send_text(resp)
+    default_ctx.sni_callback = sni_callback
+
+    server = QuietHTTPServer(("0.0.0.0", HTTPS_PORT), H)
+    server.socket = default_ctx.wrap_socket(server.socket, server_side=True)
+
+    print(f"HTTPS server listening on 0.0.0.0:{HTTPS_PORT}")
+    server.serve_forever()
+
 
 if __name__ == "__main__":
-    print("Server listening on 0.0.0.0:9000")
-    QuietHTTPServer(("0.0.0.0", 9000), H).serve_forever()
+    t1 = threading.Thread(target=serve_http, daemon=True)
+    t2 = threading.Thread(target=serve_https, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
